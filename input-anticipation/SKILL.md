@@ -165,12 +165,17 @@ fetch its destination needs, during the ~200ms between intent and click.
 
 Track a smoothed velocity, then for each candidate take the dot product of the
 heading with the direction to that candidate. A dot near `1` means "aimed
-straight at it." Require a forward cone so a glancing pass doesn't count; break
-ties by distance; fall back to nearest-target when the pointer is nearly still
-(a stopped cursor has no heading).
+straight at it." Require a forward cone so a glancing pass doesn't count, and add
+a gentle distance penalty so a nearer aligned target wins ties. When the pointer
+is nearly still there's no heading to read, so predict nothing — don't silently
+fall back to nearest-target, or every paused cursor lights something up.
+
+Update velocity in the `pointermove` handler, but run the *selection* in a single
+`requestAnimationFrame` loop reading the latest velocity. That decouples the cost
+from event frequency and gives you one place to also draw a heading indicator.
 
 ```js
-let last = null, vx = 0, vy = 0;
+let last = null, vx = 0, vy = 0, pointer = null;
 
 zone.addEventListener("pointermove", (e) => {
   if (last) {
@@ -179,26 +184,44 @@ zone.addEventListener("pointermove", (e) => {
     vy = vy * 0.7 + ((e.clientY - last.y) / dt) * 0.3;
   }
   last = { x: e.clientX, y: e.clientY, t: e.timeStamp };
-
-  const speed = Math.hypot(vx, vy);
-  let best = null, bestScore = 0.35;                      // forward-cone threshold
-
-  for (const el of targets) {
-    const r = el.getBoundingClientRect();
-    const tx = r.left + r.width / 2 - e.clientX;
-    const ty = r.top + r.height / 2 - e.clientY;
-    const td = Math.hypot(tx, ty) || 1;
-    if (speed < 0.05) {                                   // nearly still → nearest
-      if (td < bestDist) { best = el; bestDist = td; }
-      continue;
-    }
-    const align = (tx / td) * (vx / speed) + (ty / td) * (vy / speed); // -1..1
-    const score = align - td / 4000;                      // prefer aligned + near
-    if (align > 0.5 && score > bestScore) { best = el; bestScore = score; }
-  }
-  arm(best);   // highlight; if it stays predicted ~120ms, treat as confidence → prefetch
+  pointer = { x: e.clientX, y: e.clientY };
 });
+
+let predicted = null, armAt = 0;
+function frame(t) {
+  if (pointer) {
+    const speed = Math.hypot(vx, vy);
+    let best = null, bestScore = -Infinity;
+    if (speed > 0.04) {                                   // moving → has a heading
+      const nvx = vx / speed, nvy = vy / speed;
+      for (const el of targets) {
+        const r = el.getBoundingClientRect();
+        const dx = r.left + r.width / 2 - pointer.x;
+        const dy = r.top + r.height / 2 - pointer.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const align = (dx / d) * nvx + (dy / d) * nvy;    // -1..1
+        const score = align - d / 1600;                   // aligned + near wins
+        if (align > 0.62 && score > bestScore) { bestScore = score; best = el; }
+      }
+    }
+    if (best !== predicted) {                             // prediction moved
+      highlight(predicted, false); highlight(best, true);
+      predicted = best; armAt = t;                        // restart the hold timer
+    } else if (best && t - armAt > 160) {
+      prefetch(best);                                     // held → confidence → prefetch
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
 ```
+
+The lesson the demo on seangeng.com learned the hard way: **arm only the single
+current prediction, and clear it the instant the prediction moves.** A "prefetched"
+flag that accumulates across targets ends with everything lit, which destroys the
+signal — the whole point is that *one* thing reacts. Make a real prefetch cache
+idempotent and invisible; keep the *visible* armed state tied to the live
+prediction. Reset everything on `pointerleave`.
 
 This is the genuinely productive version: submenus that open along the path to
 them, links that prefetch when the user is clearly headed there, a search index
